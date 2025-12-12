@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>Keep On Drawing</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      height: 100vh;
+      background: #111;
+      color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .header {
+      padding: 12px 16px 4px;
+      font-size: 14px;
+      opacity: 0.85;
+      text-align: center;
+      line-height: 1.5;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 6px;
+      font-size: 12px;
+    }
+
+    .toolbar label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .toolbar input[type="color"] {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: none;
+      background: none;
+      cursor: pointer;
+    }
+
+    .toolbar input[type="range"] {
+      width: 100px;
+    }
+
+    button {
+      background: #222;
+      border: 1px solid #444;
+      color: #eee;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    button:hover:not(:disabled) {
+      background: #333;
+    }
+
+    button.active {
+      background: #eee;
+      color: #111;
+      border-color: #eee;
+    }
+
+    button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
+    .canvas-wrapper {
+      flex: 1 1 auto;
+      width: 100%;
+      max-width: 800px;
+      margin-bottom: 10px;
+      border: 1px solid #333;
+      background: #111;
+      position: relative;
+      overflow: hidden;
+      min-height: 400px;
+    }
+
+    #drawArea {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .footer {
+      font-size: 12px;
+      opacity: 0.6;
+      padding-bottom: 10px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    Grid Drawing Tool<br />
+    by<br />
+    Keepon Cho
+  </div>
+
+  <div class="toolbar">
+    <label>
+      템플릿
+      <button id="hexGridBtn" class="active">육각</button>
+      <button id="squareGridBtn">사각</button>
+    </label>
+    <label>
+      색상
+      <input id="colorPicker" type="color" value="#eeeeee" />
+    </label>
+    <label>
+      두께
+      <input id="widthSlider" type="range" min="1" max="30" step="1" value="4" />
+    </label>
+    <button id="eraserBtn">지우개</button>
+    <button id="undoBtn">Undo</button>
+    <button id="redoBtn">Redo</button>
+    <button id="clearBtn">전체 지우기</button>
+  </div>
+
+  <div class="canvas-wrapper">
+    <svg id="drawArea">
+      <g id="gridLayer"></g>
+      <g id="strokesLayer"></g>
+    </svg>
+  </div>
+
+  <div class="footer">
+    © 2025. Keepon Cho All Rights Reserved.
+  </div>
+
+  <script>
+    const svg = document.getElementById("drawArea");
+    const gridLayer = document.getElementById("gridLayer");
+    const strokesLayer = document.getElementById("strokesLayer");
+    const wrapper = document.querySelector(".canvas-wrapper");
+
+    const clearBtn = document.getElementById("clearBtn");
+    const eraserBtn = document.getElementById("eraserBtn");
+    const undoBtn = document.getElementById("undoBtn");
+    const redoBtn = document.getElementById("redoBtn");
+    const colorPicker = document.getElementById("colorPicker");
+    const widthSlider = document.getElementById("widthSlider");
+    const hexGridBtn = document.getElementById("hexGridBtn");
+    const squareGridBtn = document.getElementById("squareGridBtn");
+
+    // 🔧 격자 간격
+    const GRID = 60;
+    const SQRT3 = Math.sqrt(3);
+
+    // 현재 그리드 타입: "hex" | "square"
+    let gridType = "hex";
+
+    // 육각 방향: 0°, 60°, 120°
+    const hexDirections = [
+      { x: 1,    y: 0           },
+      { x: 0.5,  y: SQRT3 / 2   },
+      { x: -0.5, y: SQRT3 / 2   },
+    ];
+
+    // 사각 방향: 수평/수직 (0°, 90°)
+    const squareDirections = [
+      { x: 1, y: 0 },
+      { x: 0, y: 1 },
+    ];
+
+    // 드로잉 상태
+    let isDrawing = false;
+    let currentPolyline = null;
+    let points = [];
+
+    // 지우개 상태
+    let isErasing = false;
+    let mode = "draw"; // "draw" | "erase"
+
+    // 현재 스타일
+    let currentColor = colorPicker.value;
+    let currentWidth = parseInt(widthSlider.value, 10);
+
+    // Undo / Redo 스택
+    let undoStack = [];
+    let redoStack = [];
+
+    function hasStrokes() {
+      return strokesLayer.childElementCount > 0;
+    }
+
+    function updateGridButtonsDisabled() {
+      const disabled = hasStrokes();
+      hexGridBtn.disabled = disabled;
+      squareGridBtn.disabled = disabled;
+    }
+
+    function getLocalPoint(evt) {
+      const rect = svg.getBoundingClientRect();
+      return {
+        x: evt.clientX - rect.left,
+        y: evt.clientY - rect.top
+      };
+    }
+
+    // (x, y)를 그리드 점에 스냅
+    function snapToGrid(pt) {
+      if (gridType === "hex") {
+        const x = pt.x;
+        const y = pt.y;
+
+        const i = (x - y / SQRT3) / GRID;
+        const j = (2 * y) / (GRID * SQRT3);
+
+        const ri = Math.round(i);
+        const rj = Math.round(j);
+
+        const gx = GRID * ri + (GRID / 2) * rj;
+        const gy = (GRID * SQRT3 / 2) * rj;
+
+        return { x: gx, y: gy };
+      } else {
+        // square
+        const gx = Math.round(pt.x / GRID) * GRID;
+        const gy = Math.round(pt.y / GRID) * GRID;
+        return { x: gx, y: gy };
+      }
+    }
+
+    // 화면 전체에 격자 점 찍기
+    function drawGrid() {
+      while (gridLayer.firstChild) {
+        gridLayer.removeChild(gridLayer.firstChild);
+      }
+
+      const rect = wrapper.getBoundingClientRect();
+      const width = rect.width || 800;
+      const height = rect.height || 500;
+
+      svg.setAttribute("width", width);
+      svg.setAttribute("height", height);
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+      if (gridType === "hex") {
+        const w = GRID;
+        const h = GRID * SQRT3 / 2;
+
+        const cols = Math.ceil(width / w) + 2;
+        const rows = Math.ceil(height / h) + 2;
+
+        for (let row = -2; row <= rows; row++) {
+          const y = row * h;
+          const offset = (row % 2 === 0) ? 0 : w / 2;
+
+          for (let col = -2; col <= cols; col++) {
+            const x = col * w + offset;
+
+            if (x < -w || x > width + w || y < -h || y > height + h) continue;
+
+            const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+            dot.setAttribute("cx", x);
+            dot.setAttribute("cy", y);
+            dot.setAttribute("r", 1.8);
+            dot.setAttribute("fill", "#444");
+            dot.setAttribute("opacity", "0.8");
+            gridLayer.appendChild(dot);
+          }
+        }
+      } else {
+        // square grid
+        const cols = Math.ceil(width / GRID) + 2;
+        const rows = Math.ceil(height / GRID) + 2;
+
+        for (let row = -2; row <= rows; row++) {
+          const y = row * GRID;
+          for (let col = -2; col <= cols; col++) {
+            const x = col * GRID;
+
+            if (x < -GRID || x > width + GRID || y < -GRID || y > height + GRID) continue;
+
+            const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+            dot.setAttribute("cx", x);
+            dot.setAttribute("cy", y);
+            dot.setAttribute("r", 1.8);
+            dot.setAttribute("fill", "#444");
+            dot.setAttribute("opacity", "0.8");
+            gridLayer.appendChild(dot);
+          }
+        }
+      }
+    }
+
+    // 이동 벡터를 현재 그리드 타입에 맞는 방향 + 격자 스텝으로 스냅
+    function getSnappedStep(last, current) {
+      const dx = current.x - last.x;
+      const dy = current.y - last.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist === 0) return null;
+
+      const vx = dx / dist;
+      const vy = dy / dist;
+
+      const dirs = (gridType === "hex") ? hexDirections : squareDirections;
+
+      let bestDir = dirs[0];
+      let bestAbsDot = -1;
+
+      for (const d of dirs) {
+        const dot = vx * d.x + vy * d.y;
+        const absDot = Math.abs(dot);
+        if (absDot > bestAbsDot) {
+          bestAbsDot = absDot;
+          bestDir = d;
+        }
+      }
+
+      const proj = (dx * bestDir.x + dy * bestDir.y) / GRID;
+      if (Math.abs(proj) < 0.8) return null;
+
+      const steps = Math.round(proj);
+      if (steps === 0) return null;
+
+      return {
+        x: last.x + bestDir.x * GRID * steps,
+        y: last.y + bestDir.y * GRID * steps
+      };
+    }
+
+    // ==== Undo / Redo ====
+    function getCurrentState() {
+      return strokesLayer.innerHTML;
+    }
+
+    function loadState(state) {
+      strokesLayer.innerHTML = state;
+      updateGridButtonsDisabled();
+    }
+
+    function snapshot() {
+      undoStack.push(getCurrentState());
+      if (undoStack.length > 100) undoStack.shift();
+      redoStack = [];
+      updateGridButtonsDisabled();
+    }
+
+    function undo() {
+      if (undoStack.length <= 1) return;
+
+      const current = undoStack.pop();
+      redoStack.push(current);
+      const prev = undoStack[undoStack.length - 1];
+      loadState(prev);
+    }
+
+    function redo() {
+      if (redoStack.length === 0) return;
+
+      const next = redoStack.pop();
+      undoStack.push(next);
+      loadState(next);
+    }
+
+    // ==== 드로잉 ====
+    function startStroke(evt) {
+      isDrawing = true;
+
+      const pRaw = getLocalPoint(evt);
+      const p = snapToGrid(pRaw);
+
+      currentPolyline = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      currentPolyline.setAttribute("fill", "none");
+      currentPolyline.setAttribute("stroke", currentColor);
+      currentPolyline.setAttribute("stroke-width", String(currentWidth));
+      currentPolyline.setAttribute("stroke-linecap", "round");
+      currentPolyline.setAttribute("stroke-linejoin", "round");
+
+      strokesLayer.appendChild(currentPolyline);
+
+      points = [p];
+      currentPolyline.setAttribute("points", `${p.x},${p.y}`);
+    }
+
+    function moveStroke(evt) {
+      if (!isDrawing || !currentPolyline) return;
+
+      const currentRaw = getLocalPoint(evt);
+      const last = points[points.length - 1];
+
+      const snappedStepEnd = getSnappedStep(last, currentRaw);
+      if (!snappedStepEnd) return;
+
+      const snappedPoint = snapToGrid(snappedStepEnd);
+      const prev = points[points.length - 1];
+
+      if (Math.hypot(snappedPoint.x - prev.x, snappedPoint.y - prev.y) < 1) return;
+
+      points.push(snappedPoint);
+      const pointsStr = points.map(p => `${p.x},${p.y}`).join(" ");
+      currentPolyline.setAttribute("points", pointsStr);
+    }
+
+    function endStroke() {
+      if (!isDrawing) return;
+      isDrawing = false;
+      currentPolyline = null;
+      points = [];
+      snapshot();
+    }
+
+    // 점과 선분 사이 거리 (부분 지우개용)
+    function pointToSegmentDistance(p, a, b) {
+      const vx = b.x - a.x;
+      const vy = b.y - a.y;
+      const wx = p.x - a.x;
+      const wy = p.y - a.y;
+
+      const lenSq = vx * vx + vy * vy;
+      if (lenSq === 0) {
+        return Math.hypot(p.x - a.x, p.y - a.y);
+      }
+
+      let t = (wx * vx + wy * vy) / lenSq;
+      t = Math.max(0, Math.min(1, t));
+
+      const projX = a.x + t * vx;
+      const projY = a.y + t * vy;
+
+      return Math.hypot(p.x - projX, p.y - projY);
+    }
+
+    // 현재 위치 근처 선을 "부분 삭제"
+    function eraseAt(evt) {
+      const p = getLocalPoint(evt);
+      const threshold = 8;
+      const lines = Array.from(strokesLayer.children);
+
+      for (const line of lines) {
+        const ptsStr = line.getAttribute("points") || "";
+        const pts = ptsStr.trim().split(/\s+/).map(s => {
+          const [x, y] = s.split(",").map(Number);
+          return { x, y };
+        });
+
+        let hitIndex = -1;
+
+        for (let i = 0; i < pts.length - 1; i++) {
+          const d = pointToSegmentDistance(p, pts[i], pts[i + 1]);
+          if (d <= threshold) {
+            hitIndex = i;
+            break;
+          }
+        }
+
+        if (hitIndex === -1) continue;
+
+        const left = pts.slice(0, hitIndex + 1);
+        const right = pts.slice(hitIndex + 1);
+
+        strokesLayer.removeChild(line);
+
+        if (left.length >= 2) {
+          const l = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+          l.setAttribute("fill", "none");
+          l.setAttribute("stroke", line.getAttribute("stroke"));
+          l.setAttribute("stroke-width", line.getAttribute("stroke-width"));
+          l.setAttribute("stroke-linecap", "round");
+          l.setAttribute("stroke-linejoin", "round");
+          l.setAttribute("points", left.map(p => `${p.x},${p.y}`).join(" "));
+          strokesLayer.appendChild(l);
+        }
+
+        if (right.length >= 2) {
+          const r = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+          r.setAttribute("fill", "none");
+          r.setAttribute("stroke", line.getAttribute("stroke"));
+          r.setAttribute("stroke-width", line.getAttribute("stroke-width"));
+          r.setAttribute("stroke-linecap", "round");
+          r.setAttribute("stroke-linejoin", "round");
+          r.setAttribute("points", right.map(p => `${p.x},${p.y}`).join(" "));
+          strokesLayer.appendChild(r);
+        }
+
+        snapshot();
+        return;
+      }
+    }
+
+    // Pointer 이벤트
+    svg.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+
+      svg.setPointerCapture(e.pointerId);
+
+      if (mode === "erase") {
+        isErasing = true;
+        eraseAt(e);
+      } else {
+        isErasing = false;
+        startStroke(e);
+      }
+    });
+
+    svg.addEventListener("pointermove", (e) => {
+      if (mode === "erase") {
+        if (!isErasing) return;
+        eraseAt(e);
+      } else {
+        if (!isDrawing) return;
+        moveStroke(e);
+      }
+    });
+
+    svg.addEventListener("pointerup", (e) => {
+      try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (mode === "erase") {
+        isErasing = false;
+      } else {
+        endStroke();
+      }
+    });
+
+    svg.addEventListener("pointercancel", () => {
+      if (mode === "erase") {
+        isErasing = false;
+      } else {
+        endStroke();
+      }
+    });
+
+    // 툴바 이벤트
+    clearBtn.addEventListener("click", () => {
+      strokesLayer.innerHTML = "";
+      snapshot(); // 빈 상태도 기록
+    });
+
+    eraserBtn.addEventListener("click", () => {
+      if (mode === "draw") {
+        mode = "erase";
+        eraserBtn.classList.add("active");
+      } else {
+        mode = "draw";
+        eraserBtn.classList.remove("active");
+      }
+    });
+
+    colorPicker.addEventListener("input", (e) => {
+      currentColor = e.target.value;
+    });
+
+    widthSlider.addEventListener("input", (e) => {
+      currentWidth = parseInt(e.target.value, 10);
+    });
+
+    undoBtn.addEventListener("click", undo);
+    redoBtn.addEventListener("click", redo);
+
+    // 그리드 템플릿 변경 버튼
+    hexGridBtn.addEventListener("click", () => {
+      if (hasStrokes()) return; // 안전장치
+      gridType = "hex";
+      hexGridBtn.classList.add("active");
+      squareGridBtn.classList.remove("active");
+      drawGrid();
+    });
+
+    squareGridBtn.addEventListener("click", () => {
+      if (hasStrokes()) return; // 안전장치
+      gridType = "square";
+      squareGridBtn.classList.add("active");
+      hexGridBtn.classList.remove("active");
+      drawGrid();
+    });
+
+    function refresh() {
+      drawGrid();
+    }
+
+    window.addEventListener("resize", refresh);
+
+    window.addEventListener("load", () => {
+      refresh();
+      // 초기 상태(빈 strokesLayer)를 스냅샷
+      snapshot();
+    });
+  </script>
+</body>
+</html>
